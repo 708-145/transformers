@@ -1133,6 +1133,25 @@ class EmbeddingAccessMixin:
             self.lm_head = new_embeddings
 
 
+class SplitLinear(nn.Module):
+    def __init__(self, in_features, out_features, rank, bias=True):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rank = rank
+        self.lora_A = nn.Module()
+        self.lora_A.weight = nn.Parameter(torch.empty(rank, in_features))
+        self.lora_B = nn.Module()
+        self.lora_B.weight = nn.Parameter(torch.empty(out_features, rank))
+        if bias:
+            self.bias = nn.Parameter(torch.empty(out_features))
+        else:
+            self.register_parameter("bias", None)
+
+    def forward(self, x):
+        return nn.functional.linear(nn.functional.linear(x, self.lora_A.weight), self.lora_B.weight, self.bias)
+
+
 class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToHubMixin, PeftAdapterMixin):
     r"""
     Base class for all models.
@@ -4095,11 +4114,48 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
             # Checkpoints are safetensors
             if checkpoint_files is not None and checkpoint_files[0].endswith(".safetensors"):
                 merged_state_dict = {}
+                split_linear_candidates = defaultdict(set)
                 for file in checkpoint_files:
                     file_pointer = safe_open(file, framework="pt", device="cpu")
                     all_pointer.add(file_pointer)
                     for k in file_pointer.keys():
                         merged_state_dict[k] = file_pointer.get_slice(k)  # don't materialize yet
+                        if k.endswith(".lora_A.weight"):
+                            split_linear_candidates[k[:-14]].add("A")
+                        elif k.endswith(".lora_B.weight"):
+                            split_linear_candidates[k[:-14]].add("B")
+
+                for module_name, components in split_linear_candidates.items():
+                    if "A" in components and "B" in components:
+                        try:
+                            # Handle potential model prefix mismatch
+                            search_name = module_name
+                            if not hasattr(model, search_name.split(".")[0]) and "." in search_name:
+                                # Try stripping the first part (e.g. 'model.') if it doesn't match the instance
+                                _, search_name = search_name.split(".", 1)
+
+                            submodule = model.get_submodule(search_name)
+                            if isinstance(submodule, nn.Linear):
+                                slice_A = merged_state_dict[module_name + ".lora_A.weight"]
+                                shape_A = slice_A.get_shape()
+                                rank, in_features = shape_A
+                                out_features = submodule.out_features
+
+                                new_module = SplitLinear(
+                                    in_features, out_features, rank, bias=submodule.bias is not None
+                                )
+
+                                # Replace in parent
+                                if "." in search_name:
+                                    parent_name, child_name = search_name.rsplit(".", 1)
+                                    parent = model.get_submodule(parent_name)
+                                    setattr(parent, child_name, new_module)
+                                else:
+                                    setattr(model, search_name, new_module)
+
+                                logger.info(f"Replaced {search_name} with SplitLinear(rank={rank})")
+                        except Exception:
+                            pass
             # User passed an explicit state_dict
             elif state_dict is not None:
                 merged_state_dict = state_dict
