@@ -83,6 +83,7 @@ class Bnb4bitDeserialize(ConversionOps):
         key_weight = "weight"
         weight = input_dict.pop(key_weight)
         module, _ = get_module_from_name(model, full_layer_name)
+        
         new_value = bnb.nn.Params4bit.from_prequantized(
             data=weight,
             quantized_stats=input_dict,
@@ -90,6 +91,35 @@ class Bnb4bitDeserialize(ConversionOps):
             device=weight.device,
             module=module,
         )
+        if weight.device.type == "cpu":
+            # Dequantize immediately if on CPU as bitsandbytes doesn't support 4-bit inference on CPU
+            # but we can at least get the dequantized weights.
+            new_value = dequantize_bnb_weight(new_value)
+            
+            # Wrap back in a Parameter if it's not one (dequantize_bnb_weight returns a Tensor)
+            if not isinstance(new_value, torch.nn.Parameter):
+                new_value = torch.nn.Parameter(new_value, requires_grad=False)
+
+            # If the module is a bitsandbytes module, we must replace it with nn.Linear
+            # because Linear4bit expects Params4bit, not standard Parameter.
+            if isinstance(module, (bnb.nn.Linear4bit, bnb.nn.Linear8bitLt)):
+                if model is not None and full_layer_name and full_layer_name.endswith(".weight"):
+                     module_path = full_layer_name.rsplit(".", 1)[0]
+                     
+                     bias = module.bias is not None
+                     new_linear = torch.nn.Linear(module.in_features, module.out_features, bias=bias)
+                     new_linear.to(weight.device)
+                     
+                     target_dtype = new_linear.weight.dtype
+                     
+                     if new_value.dtype != target_dtype:
+                        new_value = torch.nn.Parameter(new_value.data.to(target_dtype), requires_grad=False)
+
+                     if module.bias is not None:
+                          new_linear.bias = torch.nn.Parameter(module.bias.data.to(target_dtype), requires_grad=False)
+                     
+                     model.set_submodule(module_path, new_linear)
+
         module._is_hf_initialized = True
         return {key_weight: new_value}
 
@@ -151,6 +181,31 @@ class Bnb8bitDeserialize(ConversionOps):
         kwargs = model.get_parameter_or_buffer(full_layer_name).__dict__
         kwargs["SCB"] = input_dict["SCB"]
         new_value = bnb.nn.Int8Params(weight, requires_grad=False, **kwargs).to(weight.device)
+
+        if weight.device.type == "cpu":
+            # Dequantize immediately if on CPU
+            new_value = dequantize_bnb_weight(new_value, state=new_value)
+            if not isinstance(new_value, torch.nn.Parameter):
+                new_value = torch.nn.Parameter(new_value, requires_grad=False)
+            
+            # If the module is a bitsandbytes module, we must replace it with nn.Linear
+            if isinstance(module, (bnb.nn.Linear4bit, bnb.nn.Linear8bitLt)):
+                if model is not None and full_layer_name and full_layer_name.endswith(".weight"):
+                     module_path = full_layer_name.rsplit(".", 1)[0]
+                     bias = module.bias is not None
+                     new_linear = torch.nn.Linear(module.in_features, module.out_features, bias=bias)
+                     new_linear.to(weight.device)
+                     
+                     target_dtype = new_linear.weight.dtype
+                     
+                     if new_value.dtype != target_dtype:
+                        new_value = torch.nn.Parameter(new_value.data.to(target_dtype), requires_grad=False)
+
+                     if module.bias is not None:
+                          new_linear.bias = torch.nn.Parameter(module.bias.data.to(target_dtype), requires_grad=False)
+                          
+                     model.set_submodule(module_path, new_linear)
+
         module._is_hf_initialized = True
         return {key_weight: new_value}
 

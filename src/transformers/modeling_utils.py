@@ -4138,7 +4138,15 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
                             if isinstance(submodule, nn.Linear):
                                 slice_A = merged_state_dict[module_name + ".lora_A.weight"]
                                 shape_A = slice_A.get_shape()
-                                rank, in_features = shape_A
+
+                                # Correctly handle potentially flattened or quantized shapes
+                                if len(shape_A) == 2 and shape_A[1] != 1:
+                                    rank, in_features = shape_A
+                                else:
+                                    in_features = submodule.in_features
+                                    total_elements_A = shape_A[0] if len(shape_A) == 1 else shape_A[0] * shape_A[1]
+                                    rank = total_elements_A // in_features
+
                                 out_features = submodule.out_features
 
                                 new_module = DecomposedLinear(
@@ -4154,6 +4162,32 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
                                     setattr(model, search_name, new_module)
 
                                 logger.info(f"Replaced {search_name} with DecomposedLinear(rank={rank})")
+
+                                # If weights are bitsandbytes quantized, we need to add WeightConverters to handle deserialization
+                                # even if no quantization_config is present (e.g. loading on CPU)
+                                is_quantized = any(k.startswith(module_name + ".lora_A.weight.quant_state") for k in merged_state_dict.keys())
+                                if is_quantized:
+                                    from .integrations.bitsandbytes import Bnb4bitDeserialize
+                                    if weight_mapping is None:
+                                        weight_mapping = []
+
+                                    for component in ["lora_A", "lora_B"]:
+                                        comp_name = f"{module_name}.{component}"
+                                        weight_mapping.append(
+                                            WeightConverter(
+                                                source_patterns=[
+                                                    f"{comp_name}.weight.nested_absmax",
+                                                    f"{comp_name}.weight.nested_quant_map",
+                                                    f"{comp_name}.weight.quant_map",
+                                                    f"{comp_name}.weight.absmax",
+                                                    f"{comp_name}.weight.quant_state.bitsandbytes__nf4",
+                                                    f"{comp_name}.weight.quant_state.bitsandbytes__fp4",
+                                                    f"{comp_name}.weight",
+                                                ],
+                                                target_patterns=[f"{comp_name}.weight"],
+                                                operations=[Bnb4bitDeserialize(hf_quantizer)],
+                                            )
+                                        )
                         except Exception:
                             pass
             # User passed an explicit state_dict
