@@ -171,32 +171,25 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
 
 
 class LlamaMLP(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, layer_idx=None):
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
 
-        if config.is_decomposed and "gate_proj" in config.decomposed_layers:
-            self.gate_proj = DecomposedLinear(
-                self.hidden_size, self.intermediate_size, rank=config.decomposed_layers["gate_proj"], bias=config.mlp_bias
-            )
-        else:
-            self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        # Construct expected keys for this layer
+        prefix = f"model.layers.{layer_idx}.mlp" if layer_idx is not None else ""
 
-        if config.is_decomposed and "up_proj" in config.decomposed_layers:
-            self.up_proj = DecomposedLinear(
-                self.hidden_size, self.intermediate_size, rank=config.decomposed_layers["up_proj"], bias=config.mlp_bias
-            )
-        else:
-            self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        def get_layer(name, in_dim, out_dim, bias=False):
+            key = f"{prefix}.{name}"
+            if config.decomposed_layers and key in config.decomposed_layers:
+                rank = config.decomposed_layers[key]
+                return DecomposedLinear(in_dim, out_dim, rank, bias=bias)
+            return nn.Linear(in_dim, out_dim, bias=bias)
 
-        if config.is_decomposed and "down_proj" in config.decomposed_layers:
-            self.down_proj = DecomposedLinear(
-                self.intermediate_size, self.hidden_size, rank=config.decomposed_layers["down_proj"], bias=config.mlp_bias
-            )
-        else:
-            self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.mlp_bias)
+        self.gate_proj = get_layer("gate_proj", self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        self.up_proj = get_layer("up_proj", self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        self.down_proj = get_layer("down_proj", self.intermediate_size, self.hidden_size, bias=config.mlp_bias)
 
         self.act_fn = ACT2FN[config.hidden_act]
 
@@ -257,53 +250,28 @@ class LlamaAttention(nn.Module):
         self.attention_dropout = config.attention_dropout
         self.is_causal = True
 
-        if config.is_decomposed and "q_proj" in config.decomposed_layers:
-            self.q_proj = DecomposedLinear(
-                config.hidden_size,
-                config.num_attention_heads * self.head_dim,
-                rank=config.decomposed_layers["q_proj"],
-                bias=config.attention_bias,
-            )
-        else:
-            self.q_proj = nn.Linear(
-                config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
-            )
+        # Construct expected keys for this layer
+        prefix = f"model.layers.{layer_idx}.self_attn" if layer_idx is not None else ""
 
-        if config.is_decomposed and "k_proj" in config.decomposed_layers:
-            self.k_proj = DecomposedLinear(
-                config.hidden_size,
-                config.num_key_value_heads * self.head_dim,
-                rank=config.decomposed_layers["k_proj"],
-                bias=config.attention_bias,
-            )
-        else:
-            self.k_proj = nn.Linear(
-                config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-            )
+        def get_layer(name, in_dim, out_dim, bias=False):
+            key = f"{prefix}.{name}"
+            if config.decomposed_layers and key in config.decomposed_layers:
+                rank = config.decomposed_layers[key]
+                return DecomposedLinear(in_dim, out_dim, rank, bias=bias)
+            return nn.Linear(in_dim, out_dim, bias=bias)
 
-        if config.is_decomposed and "v_proj" in config.decomposed_layers:
-            self.v_proj = DecomposedLinear(
-                config.hidden_size,
-                config.num_key_value_heads * self.head_dim,
-                rank=config.decomposed_layers["v_proj"],
-                bias=config.attention_bias,
-            )
-        else:
-            self.v_proj = nn.Linear(
-                config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-            )
-
-        if config.is_decomposed and "o_proj" in config.decomposed_layers:
-            self.o_proj = DecomposedLinear(
-                config.num_attention_heads * self.head_dim,
-                config.hidden_size,
-                rank=config.decomposed_layers["o_proj"],
-                bias=config.attention_bias,
-            )
-        else:
-            self.o_proj = nn.Linear(
-                config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
-            )
+        self.q_proj = get_layer(
+            "q_proj", config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.k_proj = get_layer(
+            "k_proj", config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.v_proj = get_layer(
+            "v_proj", config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.o_proj = get_layer(
+            "o_proj", config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+        )
 
     def forward(
         self,
@@ -356,7 +324,7 @@ class LlamaDecoderLayer(GradientCheckpointingLayer):
 
         self.self_attn = LlamaAttention(config=config, layer_idx=layer_idx)
 
-        self.mlp = LlamaMLP(config)
+        self.mlp = LlamaMLP(config, layer_idx=layer_idx)
         self.input_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
