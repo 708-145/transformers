@@ -39,7 +39,7 @@ from ...modeling_outputs import (
     CausalLMOutputWithPast,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
-from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
+from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, DecomposedLinear, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.generic import check_model_inputs, maybe_autocast
@@ -176,9 +176,28 @@ class LlamaMLP(nn.Module):
         self.config = config
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
-        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
-        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
-        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.mlp_bias)
+
+        if config.is_decomposed and "gate_proj" in config.decomposed_layers:
+            self.gate_proj = DecomposedLinear(
+                self.hidden_size, self.intermediate_size, rank=config.decomposed_layers["gate_proj"], bias=config.mlp_bias
+            )
+        else:
+            self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+
+        if config.is_decomposed and "up_proj" in config.decomposed_layers:
+            self.up_proj = DecomposedLinear(
+                self.hidden_size, self.intermediate_size, rank=config.decomposed_layers["up_proj"], bias=config.mlp_bias
+            )
+        else:
+            self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+
+        if config.is_decomposed and "down_proj" in config.decomposed_layers:
+            self.down_proj = DecomposedLinear(
+                self.intermediate_size, self.hidden_size, rank=config.decomposed_layers["down_proj"], bias=config.mlp_bias
+            )
+        else:
+            self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.mlp_bias)
+
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x):
@@ -238,18 +257,53 @@ class LlamaAttention(nn.Module):
         self.attention_dropout = config.attention_dropout
         self.is_causal = True
 
-        self.q_proj = nn.Linear(
-            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.k_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.v_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.o_proj = nn.Linear(
-            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
-        )
+        if config.is_decomposed and "q_proj" in config.decomposed_layers:
+            self.q_proj = DecomposedLinear(
+                config.hidden_size,
+                config.num_attention_heads * self.head_dim,
+                rank=config.decomposed_layers["q_proj"],
+                bias=config.attention_bias,
+            )
+        else:
+            self.q_proj = nn.Linear(
+                config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+            )
+
+        if config.is_decomposed and "k_proj" in config.decomposed_layers:
+            self.k_proj = DecomposedLinear(
+                config.hidden_size,
+                config.num_key_value_heads * self.head_dim,
+                rank=config.decomposed_layers["k_proj"],
+                bias=config.attention_bias,
+            )
+        else:
+            self.k_proj = nn.Linear(
+                config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            )
+
+        if config.is_decomposed and "v_proj" in config.decomposed_layers:
+            self.v_proj = DecomposedLinear(
+                config.hidden_size,
+                config.num_key_value_heads * self.head_dim,
+                rank=config.decomposed_layers["v_proj"],
+                bias=config.attention_bias,
+            )
+        else:
+            self.v_proj = nn.Linear(
+                config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            )
+
+        if config.is_decomposed and "o_proj" in config.decomposed_layers:
+            self.o_proj = DecomposedLinear(
+                config.num_attention_heads * self.head_dim,
+                config.hidden_size,
+                rank=config.decomposed_layers["o_proj"],
+                bias=config.attention_bias,
+            )
+        else:
+            self.o_proj = nn.Linear(
+                config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+            )
 
     def forward(
         self,

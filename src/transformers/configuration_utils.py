@@ -213,6 +213,7 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
         cross_attention_hidden_size: Optional[int] = None,
         add_cross_attention: bool = False,
         tie_encoder_decoder: bool = False,
+        decomposed_layers: Optional[dict[str, int]] = None,
         # Fine-tuning task arguments
         architectures: Optional[list[str]] = None,
         finetuning_task: Optional[str] = None,
@@ -338,6 +339,12 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
             except AttributeError as err:
                 logger.error(f"Can't set {key} with value {value} for {self}")
                 raise err
+
+        self.decomposed_layers = decomposed_layers
+
+    @property
+    def is_decomposed(self) -> bool:
+        return self.decomposed_layers is not None
 
     def _create_id_label_maps(self, num_labels: int):
         self.id2label = {i: f"LABEL_{i}" for i in range(num_labels)}

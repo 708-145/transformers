@@ -1133,23 +1133,23 @@ class EmbeddingAccessMixin:
             self.lm_head = new_embeddings
 
 
-class SplitLinear(nn.Module):
-    def __init__(self, in_features, out_features, rank, bias=True):
+class DecomposedLinear(nn.Module):
+    def __init__(self, in_features, out_features, rank, bias=False, device=None, dtype=None):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
         self.rank = rank
-        self.lora_A = nn.Module()
-        self.lora_A.weight = nn.Parameter(torch.empty(rank, in_features))
-        self.lora_B = nn.Module()
-        self.lora_B.weight = nn.Parameter(torch.empty(out_features, rank))
-        if bias:
-            self.bias = nn.Parameter(torch.empty(out_features))
-        else:
-            self.register_parameter("bias", None)
+
+        # lora_A projects inputs to rank dimension: (batch, in) -> (batch, rank)
+        self.lora_A = nn.Linear(in_features, rank, bias=False, device=device, dtype=dtype)
+
+        # lora_B projects rank dimension to output: (batch, rank) -> (batch, out)
+        self.lora_B = nn.Linear(rank, out_features, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x):
-        return nn.functional.linear(nn.functional.linear(x, self.lora_A.weight), self.lora_B.weight, self.bias)
+        x = self.lora_A(x)
+        x = self.lora_B(x)
+        return x
 
 
 class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToHubMixin, PeftAdapterMixin):
@@ -4141,7 +4141,7 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
                                 rank, in_features = shape_A
                                 out_features = submodule.out_features
 
-                                new_module = SplitLinear(
+                                new_module = DecomposedLinear(
                                     in_features, out_features, rank, bias=submodule.bias is not None
                                 )
 
@@ -4153,7 +4153,7 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
                                 else:
                                     setattr(model, search_name, new_module)
 
-                                logger.info(f"Replaced {search_name} with SplitLinear(rank={rank})")
+                                logger.info(f"Replaced {search_name} with DecomposedLinear(rank={rank})")
                         except Exception:
                             pass
             # User passed an explicit state_dict
