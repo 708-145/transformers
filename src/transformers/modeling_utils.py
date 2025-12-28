@@ -1146,6 +1146,18 @@ class DecomposedLinear(nn.Module):
         # lora_B projects rank dimension to output: (batch, rank) -> (batch, out)
         self.lora_B = nn.Linear(rank, out_features, bias=bias, device=device, dtype=dtype)
 
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # Some models (e.g. CRM) include a "sigma" vector for reference but it is folded into A and B.
+        # We ignore it here to avoid unexpected key errors.
+        sigma_key = prefix + "sigma"
+        if sigma_key in state_dict:
+            del state_dict[sigma_key]
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def forward(self, x):
         x = self.lora_A(x)
         x = self.lora_B(x)
